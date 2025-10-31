@@ -1,0 +1,15 @@
+Builds/
+JuceLibraryCode/
+*.user
+*.suo
+*.sdf
+*.opensdf
+*.db
+.vs/
+*.opendb
+ipch/
+x64/
+Debug/
+Release/
+.DS_Store
+Thumbs.db
