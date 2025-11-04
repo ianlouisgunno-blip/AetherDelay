@@ -19,13 +19,47 @@ AetherDelayAudioProcessor::AetherDelayAudioProcessor()
                       #endif
                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)
                      #endif
-                       )
+                       ),
+    apvts(*this, nullptr, "Parameters", createParameters())
 #endif
 {
 }
 
 AetherDelayAudioProcessor::~AetherDelayAudioProcessor()
 {
+}
+
+//Create parameters method
+juce::AudioProcessorValueTreeState::ParameterLayout
+AetherDelayAudioProcessor::createParameters()
+{
+    std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
+
+    // Create Delay Time parameter (0 to 2 seconds, default 0.5)
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        "delayTime",    // ID - how you reference it in code
+        "Delay Time",   // Name - what users see
+        0.0f,           // Minimum value
+        2.0f,           // Maximum value
+        0.5f));         // Default value
+
+    // Create Feedback parameter (0% to 95%, default 50%)
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        "feedback",
+        "Feedback",
+        0.0f,      // 0% feedback (no repeats)
+        0.95f,     // 95% feedback (lots of repeats)
+        0.5f));    // 50% default
+
+    // Create Dry/Wet parameter (0% to 100%, default 50%)
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        "dryWet",
+        "Dry/Wet",
+        0.0f,      // 0% = all dry (original signal)
+        1.0f,      // 100% = all wet (delayed signal)
+        0.5f));    // 50/50 mix
+
+    return { params.begin(), params.end() };
 }
 
 //==============================================================================
@@ -95,6 +129,12 @@ void AetherDelayAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
 {
     // Use this method as the place to do any pre-playback
     // initialisation that you need..
+    // 
+    // Allocate delay buffers (2 seconds + safety margin)
+    int bufferSize = static_cast<int>(sampleRate * 2.0) + samplesPerBlock;
+    delayBufferLeft.resize(bufferSize, 0.0f);
+    delayBufferRight.resize(bufferSize, 0.0f);
+    writePosition = 0;
 }
 
 void AetherDelayAudioProcessor::releaseResources()
@@ -129,32 +169,65 @@ bool AetherDelayAudioProcessor::isBusesLayoutSupported (const BusesLayout& layou
 }
 #endif
 
-void AetherDelayAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+void AetherDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels  = getTotalNumInputChannels();
+    auto totalNumInputChannels = getTotalNumInputChannels();
     auto totalNumOutputChannels = getTotalNumOutputChannels();
 
-    // In case we have more outputs than inputs, this code clears any output
-    // channels that didn't contain input data, (because these aren't
-    // guaranteed to be empty - they may contain garbage).
-    // This is here to avoid people getting screaming feedback
-    // when they first compile a plugin, but obviously you don't need to keep
-    // this code if your algorithm always overwrites all the output channels.
+    // Clear any output channels that didn't contain input data
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
-        buffer.clear (i, 0, buffer.getNumSamples());
+        buffer.clear(i, 0, buffer.getNumSamples());
 
-    // This is the place where you'd normally do the guts of your plugin's
-    // audio processing...
-    // Make sure to reset the state if your inner loop is processing
-    // the samples and the outer loop is handling the channels.
-    // Alternatively, you can process the samples with the channels
-    // interleaved by keeping the same state.
-    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    // GET CURRENT PARAMETER VALUES
+    auto delayTime = apvts.getRawParameterValue("delayTime")->load();
+    auto feedback = apvts.getRawParameterValue("feedback")->load();
+    auto dryWet = apvts.getRawParameterValue("dryWet")->load();
+
+    // Convert delay time to samples
+    int delaySamples = static_cast<int>(delayTime * getSampleRate());
+    int bufferLength = static_cast<int>(delayBufferLeft.size());
+
+    // PROCESS EACH SAMPLE
+    for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
     {
-        auto* channelData = buffer.getWritePointer (channel);
+        // Calculate read position (where to read delayed audio from)
+        int readPos = writePosition - delaySamples;
+        if (readPos < 0)
+            readPos += bufferLength;  // Wrap around for circular buffer
 
-        // ..do something to the data...
+        // PROCESS LEFT CHANNEL
+        if (totalNumInputChannels > 0)
+        {
+            float drySignal = buffer.getSample(0, sample);        // Current input
+            float delayedSignal = delayBufferLeft[readPos];       // Delayed audio
+
+            // Write to delay buffer: input + feedback
+            delayBufferLeft[writePosition] = drySignal + (delayedSignal * feedback);
+
+            // Mix dry and wet signals
+            float output = (drySignal * (1.0f - dryWet)) + (delayedSignal * dryWet);
+            buffer.setSample(0, sample, output);
+        }
+
+        // PROCESS RIGHT CHANNEL
+        if (totalNumInputChannels > 1)
+        {
+            float drySignal = buffer.getSample(1, sample);
+            float delayedSignal = delayBufferRight[readPos];
+
+            // Write to delay buffer: input + feedback
+            delayBufferRight[writePosition] = drySignal + (delayedSignal * feedback);
+
+            // Mix dry and wet signals
+            float output = (drySignal * (1.0f - dryWet)) + (delayedSignal * dryWet);
+            buffer.setSample(1, sample, output);
+        }
+
+        // Move write position forward (circular)
+        writePosition++;
+        if (writePosition >= bufferLength)
+            writePosition = 0;  // Wrap back to start
     }
 }
 
@@ -166,21 +239,23 @@ bool AetherDelayAudioProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* AetherDelayAudioProcessor::createEditor()
 {
-    return new AetherDelayAudioProcessorEditor (*this);
+    return new AetherDelayAudioProcessorEditor(*this);
 }
 
 //==============================================================================
-void AetherDelayAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+void AetherDelayAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
-    // You should use this method to store your parameters in the memory block.
-    // You could do that either as raw data, or use the XML or ValueTree classes
-    // as intermediaries to make it easy to save and load complex data.
+    auto state = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml(state.createXml());
+    copyXmlToBinary(*xml, destData);
 }
 
-void AetherDelayAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+void AetherDelayAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    // You should use this method to restore your parameters from this memory block,
-    // whose contents will have been created by the getStateInformation() call.
+    std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
+    if (xmlState.get() != nullptr)
+        if (xmlState->hasTagName(apvts.state.getType()))
+            apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
 }
 
 //==============================================================================
